@@ -2,7 +2,8 @@
 # frozen_string_literal: true
 
 # Queries the Overpass API for the buildings inside a bounding box and writes
-# an SVG file plotting their footprint polygons.
+# an SVG file plotting their footprint polygons along with each building's
+# minimum-area bounding rectangle.
 #
 # Usage:
 #   isocity [options] NORTH WEST SOUTH EAST
@@ -42,10 +43,10 @@ module Isocity
     # The first ring is the outer outline, any further rings are holes.
     Building = Struct.new(:id, :rings)
 
-    attr_reader :bbox, :url, :query_timeout, :width, :cache_dir, :bypass_cache, :name
+    attr_reader :bbox, :url, :query_timeout, :width, :cache_dir, :bypass_cache, :name, :cache_file
 
     def initialize(bbox:, url: DEFAULT_URL, query_timeout: DEFAULT_TIMEOUT, width: DEFAULT_WIDTH,
-      cache_dir: DEFAULT_CACHE_DIR, bypass_cache: false, name: nil)
+      cache_dir: DEFAULT_CACHE_DIR, bypass_cache: false, name: nil, cache_file: nil)
       raise Error, "query timeout must be positive" unless query_timeout.to_i > 0
       raise Error, "width must be positive" unless width.to_i > 0
 
@@ -56,6 +57,28 @@ module Isocity
       @cache_dir = cache_dir
       @bypass_cache = bypass_cache
       @name = name
+      @cache_file = cache_file
+    end
+
+    # Builds a tool that reads its Overpass response from a local cache file
+    # (as written by save_cache), taking the bounding box and location name
+    # from the file's isocity metadata. No network access is ever attempted.
+    def self.from_cache_file(path, **opts)
+      data = JSON.parse(File.read(path))
+      meta = data.is_a?(Hash) ? data["isocity"] : nil
+      bbox_data = meta.is_a?(Hash) ? meta["bbox"] : nil
+      unless bbox_data.is_a?(Hash)
+        raise Error, "cache file #{path} has no isocity metadata with a bbox; cannot determine the area"
+      end
+
+      bbox = Bbox.new(bbox_data["north"], bbox_data["west"], bbox_data["south"], bbox_data["east"])
+      # An explicit name: option overrides the name stored in the metadata.
+      name = opts.delete(:name) || (meta["name"].to_s.empty? ? nil : meta["name"])
+      new(bbox: bbox, cache_file: path, name: name, **opts)
+    rescue JSON::ParserError => e
+      raise Error, "could not parse cache file #{path} as JSON: #{e.message}"
+    rescue Errno::ENOENT
+      raise Error, "cache file not found: #{path}"
     end
 
     # Transliterates accents (NFKD + ASCII), downcases and constrains the name
@@ -70,10 +93,11 @@ module Isocity
     def self.parse_args(argv)
       options = {
         output: nil, url: DEFAULT_URL, timeout: DEFAULT_TIMEOUT, width: DEFAULT_WIDTH,
-        bypass_cache: false, name: nil, coords: nil
+        bypass_cache: false, name: nil, cache: nil, coords: nil
       }
       parser = OptionParser.new do |o|
-        o.banner = "Usage: #{$PROGRAM_NAME} [options] NORTH WEST SOUTH EAST"
+        o.banner = "Usage: #{$PROGRAM_NAME} [options] NORTH WEST SOUTH EAST\n" \
+          "       #{$PROGRAM_NAME} --cache FILE [options]"
         o.separator ""
         o.separator "Plots OpenStreetMap building footprints (via the Overpass API) inside"
         o.separator "the rectangle NORTH WEST SOUTH EAST (decimal degrees) as an SVG file."
@@ -95,28 +119,39 @@ module Isocity
           "Ignore the cached Overpass response and query the API again") do
           options[:bypass_cache] = true
         end
+        o.on("-c", "--cache FILE",
+          "Load the Overpass response from a local cache file instead of querying",
+          "the API; the bounding box is read from the file's isocity metadata") do |v|
+          options[:cache] = v
+        end
         o.on("-h", "--help", "Show this help") do
           puts o
           exit
         end
       end
       rest = split_args(argv, parser)
-      if rest.size != 4
-        raise Error, "expected exactly 4 arguments: NORTH WEST SOUTH EAST\n\n#{parser}"
+      if options[:cache]
+        unless rest.empty?
+          raise Error, "no NORTH WEST SOUTH EAST arguments expected with --cache\n\n#{parser}"
+        end
+      else
+        if rest.size != 4
+          raise Error, "expected exactly 4 arguments: NORTH WEST SOUTH EAST\n\n#{parser}"
+        end
+        coords = rest.map { |arg| parse_coordinate(arg) }
+        north, west, south, east = coords
+        unless south >= -90 && north <= 90 && south < north
+          raise Error, "need -90 <= SOUTH < NORTH <= 90, got SOUTH=#{south} NORTH=#{north}"
+        end
+        unless west >= -180 && east <= 180 && west < east
+          raise Error, "need -180 <= WEST < EAST <= 180, got WEST=#{west} EAST=#{east}"
+        end
+        options[:coords] = coords
       end
-      coords = rest.map { |arg| parse_coordinate(arg) }
-      north, west, south, east = coords
-      unless south >= -90 && north <= 90 && south < north
-        raise Error, "need -90 <= SOUTH < NORTH <= 90, got SOUTH=#{south} NORTH=#{north}"
-      end
-      unless west >= -180 && east <= 180 && west < east
-        raise Error, "need -180 <= WEST < EAST <= 180, got WEST=#{west} EAST=#{east}"
-      end
-      options[:coords] = coords
       options
     end
 
-    VALUE_OPTIONS = %w[-o --output -u --url -t --timeout -w --width -n --name].freeze
+    VALUE_OPTIONS = %w[-o --output -u --url -t --timeout -w --width -n --name -c --cache].freeze
 
     # Splits argv into option tokens (parsed by OptionParser) and positional
     # arguments. A token that parses as a number is always positional, so
@@ -182,6 +217,10 @@ module Isocity
     # Returns the buildings, using the cached Overpass response when present
     # (unless bypass_cache is set). Fresh responses are saved to the cache.
     def fetch_overpass
+      if cache_file
+        warn "loading Overpass response from cache file: #{cache_file}"
+        return parse_overpass(File.read(cache_file))
+      end
       if !bypass_cache && File.exist?(cache_path)
         warn "using cached Overpass response: #{cache_path}"
         return parse_overpass(File.read(cache_path))
@@ -346,6 +385,76 @@ module Isocity
       coords
     end
 
+    # Projects the outer ring of a building to SVG (x, y) coordinates.
+    def building_points(building)
+      ring = building.rings.first
+      ring ? ring.map { |lat, lon| project(lat, lon) } : []
+    end
+
+    # The minimum-area bounding rectangle of a building's outer ring, as four
+    # (x, y) corner points. Nil when the ring has fewer than 3 distinct points.
+    def building_hull(building)
+      min_area_rect(building_points(building))
+    end
+
+    # Convex hull of (x, y) points via Andrew's monotone chain, returned
+    # counterclockwise without repeating the first point.
+    def convex_hull(points)
+      pts = points.uniq.sort
+      return pts if pts.size < 3
+
+      lower = []
+      pts.each do |p|
+        lower.pop while lower.size >= 2 && cross(lower[-2], lower[-1], p) <= 0
+        lower << p
+      end
+      upper = []
+      pts.reverse_each do |p|
+        upper.pop while upper.size >= 2 && cross(upper[-2], upper[-1], p) <= 0
+        upper << p
+      end
+      lower[0...-1] + upper[0...-1]
+    end
+
+    # Minimum-area enclosing rectangle of (x, y) points. By the rotating
+    # calipers theorem, one side of the optimal rectangle is collinear with
+    # an edge of the convex hull, so it suffices to measure the bounding box
+    # in the frame of every hull edge. Returns the four corners, or nil for
+    # degenerate (collinear) input.
+    def min_area_rect(points)
+      hull = convex_hull(points)
+      return nil if hull.size < 3
+
+      best_area = nil
+      best_corners = nil
+      hull.each_with_index do |p, i|
+        q = hull[(i + 1) % hull.size]
+        dx = q[0] - p[0]
+        dy = q[1] - p[1]
+        len = Math.hypot(dx, dy)
+        next if len.zero?
+
+        ux, uy = dx / len, dy / len
+        vx, vy = -uy, ux
+        us = hull.map { |pt| pt[0] * ux + pt[1] * uy }
+        vs = hull.map { |pt| pt[0] * vx + pt[1] * vy }
+        u0, u1 = us.min, us.max
+        v0, v1 = vs.min, vs.max
+        area = (u1 - u0) * (v1 - v0)
+        next unless best_area.nil? || area < best_area
+
+        best_area = area
+        best_corners = [[u0, v0], [u1, v0], [u1, v1], [u0, v1]].map do |u, v|
+          [u * ux + v * vx, u * uy + v * vy]
+        end
+      end
+      best_corners
+    end
+
+    def cross(o, a, b)
+      (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+    end
+
     # Equirectangular projection: x grows east, y grows south (SVG y axis).
     def projection
       lat0 = (bbox.north + bbox.south) / 2.0
@@ -382,6 +491,13 @@ module Isocity
         lines << %(    <path d="#{subpaths.join(" ")}"/>) unless subpaths.empty?
       end
       lines << "  </g>"
+      hulls = buildings.filter_map { |building| building_hull(building) }
+      unless hulls.empty?
+        lines << %(  <g fill="none" stroke="#3060b0" stroke-width="#{stroke}" ) +
+          %(stroke-dasharray="6 4">)
+        hulls.each { |rect| lines << %(    <path d="#{xy_path(rect)}"/>) }
+        lines << "  </g>"
+      end
       lines << "</svg>"
       lines.join("\n") + "\n"
     end
@@ -389,6 +505,12 @@ module Isocity
     def ring_path(coords)
       data = coords.map { |lat, lon| project(lat, lon) }
         .map { |x, y| "#{fmt(x)},#{fmt(y)}" }
+      "M #{data.join(" L ")} Z"
+    end
+
+    # Path data for an already-projected polygon of (x, y) points.
+    def xy_path(points)
+      data = points.map { |x, y| "#{fmt(x)},#{fmt(y)}" }
       "M #{data.join(" L ")} Z"
     end
 
@@ -412,10 +534,17 @@ module Isocity
 
     def self.main(argv)
       options = parse_args(argv)
-      bbox = Bbox.new(*options[:coords])
-      tool = new(bbox: bbox, url: options[:url], query_timeout: options[:timeout],
-        width: options[:width], bypass_cache: options[:bypass_cache], name: options[:name])
-      output = options[:output] || "buildings_#{bbox}.svg"
+      if options[:cache]
+        tool = from_cache_file(options[:cache], width: options[:width], name: options[:name])
+        sanitized = sanitize_name(options[:name])
+        default_out = sanitized.empty? ? File.basename(options[:cache], ".json") : sanitized
+        output = options[:output] || default_out + ".svg"
+      else
+        bbox = Bbox.new(*options[:coords])
+        tool = new(bbox: bbox, url: options[:url], query_timeout: options[:timeout],
+          width: options[:width], bypass_cache: options[:bypass_cache], name: options[:name])
+        output = options[:output] || "buildings_#{bbox}.svg"
+      end
       tool.run(output)
     rescue Error, OptionParser::ParseError => e
       warn "error: #{e.message}"

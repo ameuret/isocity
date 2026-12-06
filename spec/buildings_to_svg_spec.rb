@@ -205,7 +205,8 @@ RSpec.describe Isocity::BuildingsToSvg do
         '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 1800"'
       )
       expect(svg).to include('fill-rule="evenodd"')
-      expect(svg.scan("<path ").size).to eq(2)
+      # 2 footprint paths + 2 minimum-area bounding rectangle paths.
+      expect(svg.scan("<path ").size).to eq(4)
       expect(svg).to include('<path d="M 0,900 L 300,900 L 300,600 L 0,600 L 0,900 Z"/>')
       expect(svg).to include(
         "M 600,900 L 900,900 L 900,600 L 600,600 L 600,900 Z " \
@@ -371,6 +372,151 @@ RSpec.describe Isocity::BuildingsToSvg do
       thread.value
       data = JSON.parse(File.read(fresh.cache_path))
       expect(data["elements"]).to eq(JSON.parse(other_fixture)["elements"])
+    end
+  end
+
+  describe "minimum area bounding rectangles" do
+    def polygon_area(points)
+      closed = points + [points.first]
+      closed.each_cons(2).sum { |a, b| a[0] * b[1] - b[0] * a[1] }.abs / 2.0
+    end
+
+    it "computes the convex hull without interior points" do
+      points = [[0, 0], [4, 0], [4, 3], [0, 3], [2, 1], [1, 1]]
+      expect(tool.convex_hull(points).sort).to eq([[0, 0], [0, 3], [4, 0], [4, 3]])
+    end
+
+    it "returns nil for degenerate (collinear) point sets" do
+      expect(tool.min_area_rect([[0, 0], [1, 1], [2, 2]])).to be_nil
+    end
+
+    it "recovers a rotated rectangle with the expected area" do
+      angle = 30 * Math::PI / 180
+      corners = [[-2, -0.5], [2, -0.5], [2, 0.5], [-2, 0.5]].map do |x, y|
+        [(x * Math.cos(angle) - y * Math.sin(angle)).round(6),
+          (x * Math.sin(angle) + y * Math.cos(angle)).round(6)]
+      end
+      rect = tool.min_area_rect(corners)
+      expect(rect.size).to eq(4)
+      expect(polygon_area(rect)).to be_within(0.001).of(4.0)
+    end
+
+    it "finds the axis-aligned minimum for an L-shaped polygon" do
+      points = [[0, 0], [4, 0], [4, 1], [1, 1], [1, 3], [0, 3]]
+      rect = tool.min_area_rect(points)
+      expect(polygon_area(rect)).to be_within(0.001).of(12.0)
+    end
+
+    it "plots one hull path per building in a separate dashed group" do
+      svg = tool.svg_document(buildings)
+      expect(svg).to include('stroke-dasharray="6 4"')
+      # 2 footprint paths + 2 hull paths.
+      expect(svg.scan("<path ").size).to eq(4)
+      # Building 100 is an axis-aligned square, so its hull is the same square.
+      expect(svg).to include('<path d="M 0,600 L 300,600 L 300,900 L 0,900 Z"/>')
+    end
+  end
+
+  describe "--cache input mode" do
+    it "accepts -c/--cache FILE without coordinates" do
+      expect(described_class.parse_args(%w[--cache foo.json])[:cache]).to eq("foo.json")
+      expect(described_class.parse_args(%w[-c foo.json])[:cache]).to eq("foo.json")
+      expect(described_class.parse_args(%w[--cache=foo.json])[:cache]).to eq("foo.json")
+      expect(described_class.parse_args(%w[--cache foo.json])[:coords]).to be_nil
+    end
+
+    it "rejects coordinates combined with --cache" do
+      expect { described_class.parse_args(%w[--cache foo.json 1 2 3 4]) }
+        .to raise_error(described_class::Error, /--cache/)
+    end
+
+    it "still requires 4 coordinates without --cache" do
+      expect { described_class.parse_args(%w[1 2 3]) }
+        .to raise_error(described_class::Error, /4 arguments/)
+    end
+
+    describe ".from_cache_file" do
+      def write_cache(dir, with_meta: true)
+        data = JSON.parse(fixture)
+        if with_meta
+          data["isocity"] = {
+            "version" => described_class::CACHE_KEY_VERSION,
+            "bbox" => {"north" => 0.003, "west" => 2.0, "south" => -0.003, "east" => 2.004},
+            "name" => "Den En Chofu 5 chome",
+            "cached_at" => "2026-12-06T10:00:00Z"
+          }
+        end
+        path = File.join(dir, "cached.json")
+        File.write(path, JSON.pretty_generate(data))
+        path
+      end
+
+      it "builds a tool from the bbox stored in the cache metadata" do
+        Dir.mktmpdir do |dir|
+          path = write_cache(dir)
+          tool = described_class.from_cache_file(path, url: "http://127.0.0.1:1/api/interpreter")
+          expect(tool.bbox).to eq(described_class::Bbox.new(0.003, 2.0, -0.003, 2.004))
+          expect(tool.name).to eq("Den En Chofu 5 chome")
+          expect(tool.fetch_overpass.map(&:id)).to eq([100, 300])
+        end
+      end
+
+      it "renders the SVG without any network access" do
+        Dir.mktmpdir do |dir|
+          path = write_cache(dir)
+          tool = described_class.from_cache_file(path, url: "http://127.0.0.1:1/api/interpreter")
+          out = File.join(dir, "out.svg")
+          expect(tool.run(out)).to eq(2)
+          expect(File.read(out)).to include("<svg")
+        end
+      end
+
+      it "raises a clear error when the file has no isocity metadata" do
+        Dir.mktmpdir do |dir|
+          path = write_cache(dir, with_meta: false)
+          expect { described_class.from_cache_file(path) }
+            .to raise_error(described_class::Error, /metadata/)
+        end
+      end
+
+      it "lets an explicit name: override the metadata name" do
+        Dir.mktmpdir do |dir|
+          path = write_cache(dir)
+          expect(described_class.from_cache_file(path).name).to eq("Den En Chofu 5 chome")
+          expect(described_class.from_cache_file(path, name: "New Name").name).to eq("New Name")
+        end
+      end
+
+      it "honors --name in --cache mode for the default output file name" do
+        Dir.mktmpdir do |dir|
+          write_cache(dir)
+          Dir.chdir(dir) do
+            described_class.main(["--cache", "cached.json", "-n", "Hôtel de Ville!"])
+          end
+          expect(File.exist?(File.join(dir, "hotel-de-ville.svg"))).to be(true)
+        end
+      end
+
+      it "falls back to the cache file name when --name is not given" do
+        Dir.mktmpdir do |dir|
+          write_cache(dir)
+          Dir.chdir(dir) do
+            described_class.main(["--cache", "cached.json"])
+          end
+          expect(File.exist?(File.join(dir, "cached.svg"))).to be(true)
+        end
+      end
+
+      it "raises a clear error for a missing or invalid file" do
+        expect { described_class.from_cache_file("/nonexistent/x.json") }
+          .to raise_error(described_class::Error, /cache file/)
+        Dir.mktmpdir do |dir|
+          path = File.join(dir, "bad.json")
+          File.write(path, "not json")
+          expect { described_class.from_cache_file(path) }
+            .to raise_error(described_class::Error, /JSON/)
+        end
+      end
     end
   end
 end
