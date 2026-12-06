@@ -1,0 +1,5 @@
+/coverage/
+/cache/
+*.svg
+*.gem
+/pkg/
