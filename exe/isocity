@@ -1,6 +1,9 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
 
+# Works both from a repo checkout (lib/ next to exe/) and from an installed gem.
+$LOAD_PATH.unshift(File.expand_path("../lib", __dir__))
+
 require "isocity"
 
 Isocity::BuildingsToSvg.main(ARGV)

@@ -2,12 +2,8 @@
 
 ## Project
 
-- Ruby CLI application that manages the obsidian.json file holding the
-registered vaults that appear in the GUI dropdown list.
-- It also wraps the official Obsidian CLI to provide missing features
-  such as opening a file in a new window leveraging the host OS
-  facilities: xdg-open, open, start + obsidian://URI.
-- It is packaged as a gem.
+- Ruby CLI application to create and modify video game city maps from
+  real cities.
 
 ## Testing
 
@@ -23,12 +19,12 @@ registered vaults that appear in the GUI dropdown list.
 
 ## Logbook
 
-- Session history lives in `logbook/` (see `logbook/README.md` for the
-  full conventions). One append-only file per session: `OVM-NNN.md`,
-  next free number after the highest existing entry.
-- An index file (OVM-index.md) is maintained to support progressive
+- Session history lives in `logbook/`. 
+  One append-only file per session: `ISC-NNN.md`, next free number after
+  the highest existing entry.
+- An index file (ISC-index.md) is maintained to support progressive
   discovery of the project history. One-line MD link per logbook entry:
-  `[Session 4: Security-hardened sanitizer with explicit suspicion](OVM-0004.md)`
+  `[Session 4: Security-hardened sanitizer with explicit suspicion](ISC-0004.md)`
 - Entries are written at the end of a session (or a meaningful chunk of
   work) when the user asks, with sections: Summary, What was done,
   Discoveries, Mistakes, Decisions and arbitration, Open items.
@@ -56,15 +52,12 @@ registered vaults that appear in the GUI dropdown list.
 ## Code style
 
 - Prefer a spec-first (red/green) approach for bug fixes: add the failing
-  spec, then fix the code.
-- In specs, express setup preconditions ("the world is in the state this
-  test needs") with the `given(description, predicate)` helper (defined in
-  spec/support/given.rb, included via spec_helper), not as `expect` calls;
-  reserve `expect` for the behavior under test.
+  spec, Stop and ask the user to review the proposed interface as exercised
+  by the spec. Then fix the code.
+- In specs, express setup preconditions, given "the world is in the state this
+  test needs", when "I take this action", then "this should happen" with `expect`s
+  for the behavior under test. Use the `bdd` gem.
 - Use standardrb as a linter.
-- Use reek to get insights about refactoring opportunities. Reek's
-  warnings must be reviewed with the user, along with the agent's
-  assessment, before acting on them.
 
 ## Security
 
